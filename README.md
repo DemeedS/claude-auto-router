@@ -12,5 +12,7 @@ A quick Haiku call rates the prompt (easy / normal / hard / extreme), then:
 
 Edit the `TIERS` block in `hooks/register.ts` to change this.
 
+Start a prompt with `@opus`, `@sonnet`, `@max` or a rating like `@hard` to skip the judge. Short follow-ups such as "yes" or "try again" keep the previous turn's pick. Each decision is logged to `~/.claude/auto-router.log`.
+
 ## Install
 `/plugin install auto-router --marketplace DemeedS/claude-auto-router`

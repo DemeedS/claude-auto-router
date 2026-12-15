@@ -1,4 +1,7 @@
 import type { Register } from 'claude-code'
+import { appendFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 type Tier = { model: string; effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max'; label: string }
 
@@ -13,6 +16,19 @@ const TIERS: Record<string, Tier> = {
 }
 const FALLBACK = 'normal'
 
+// Typing "@opus fix this" or "@hard ..." at the start of a prompt skips the judge.
+const OVERRIDES: Record<string, string> = {
+  easy: 'easy', normal: 'normal', hard: 'hard', extreme: 'extreme',
+  sonnet: 'normal', opus: 'hard', max: 'extreme',
+}
+const OVERRIDE_RE = /^@(\w+)\s+/i
+
+// Short follow-ups ("yes", "go ahead", "try again") keep the previous turn's tier
+// instead of paying for another Haiku call.
+const FOLLOWUP_MAX_CHARS = 24
+
+const LOG_FILE = join(homedir(), '.claude', 'auto-router.log')
+
 const JUDGE = `You rate how hard a user's request to an AI coding/work assistant is.
 Reply with exactly one word:
 easy    - quick lookup, short factual answer, tiny edit, rename, chit-chat
@@ -26,6 +42,7 @@ Request:
 export const register: Register = on => {
   const texts = new Map<string, string>() // turnId -> prompt text
   const picked = new Map<string, Tier>() // turnId -> decision
+  let lastTurnId: string | undefined
 
   on('turn.start', ($, e, next) => {
     texts.set(e.turnId, e.text)
@@ -38,10 +55,26 @@ export const register: Register = on => {
 
     let tier = picked.get(e.turnId)
     if (!tier) {
-      const text = (texts.get(e.turnId) ?? '').trim()
-      tier = TIERS[FALLBACK]!
+      let text = (texts.get(e.turnId) ?? '').trim()
       // Continuations with no typed prompt keep the session's own settings.
-      if (text.length > 0) {
+      if (text.length === 0) return yield* next(e)
+
+      let source = 'judge'
+      const forced = text.match(OVERRIDE_RE)
+      const previous = lastTurnId ? picked.get(lastTurnId) : undefined
+      if (forced && OVERRIDES[forced[1]] !== undefined) {
+        tier = TIERS[OVERRIDES[forced[1]]]
+        text = text.slice(forced[0].length)
+        source = 'override'
+      } else if (forced) {
+        tier = TIERS[OVERRIDES[forced[1].toLowerCase()]]
+        text = text.slice(forced[0].length)
+        source = 'override'
+      } else if (previous && text.length < FOLLOWUP_MAX_CHARS) {
+        tier = previous
+        source = 'followup'
+      } else {
+        tier = TIERS[FALLBACK]!
         const r = await $.model.complete({
           model: 'haiku',
           prompt: JUDGE + text.slice(0, 4000),
@@ -53,12 +86,13 @@ export const register: Register = on => {
           const word = r.text.trim().toLowerCase().split(/\W+/)[0] ?? ''
           tier = TIERS[word] ?? tier
         }
-      } else {
-        return yield* next(e)
       }
+
       picked.set(e.turnId, tier)
       texts.delete(e.turnId)
-      $.ui.status(`auto: ${tier.label}`)
+      lastTurnId = e.turnId
+      appendFile(LOG_FILE, `${new Date().toISOString()} ${source} ${tier.label} ${JSON.stringify(text.slice(0, 80))}\n`)
+      $.ui.status(`auto: ${tier.label}${source === 'judge' ? '' : ` (${source})`}`)
     }
 
     return yield* next({ ...e, model: tier.model, effort: tier.effort })
